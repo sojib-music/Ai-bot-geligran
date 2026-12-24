@@ -10,6 +10,7 @@ import requests
 import telebot
 from telebot.types import (
     BotCommand,
+    BotCommandScopeAllChatAdministrators,
     BotCommandScopeChat,
     BotCommandScopeDefault,
     ChatPermissions,
@@ -104,8 +105,8 @@ def fetch_site_live_context():
         res = requests.get(site_url, timeout=5)
         if res.status_code == 200:
             return res.text[:3000]
-    except Exception as e:
-        print("Site fetch error:", e)
+    except:
+        pass
     return "ওয়েবসাইট থেকে লাইভ ডাটা পাওয়া যায়নি।"
 
 
@@ -142,7 +143,6 @@ def ask_gemini(prompt):
     return None
 
 
-# শুধুমাত্র অনুমোদিত অ্যাডমিন চ্যাট আইডি চেক
 def is_strict_admin(user_id):
     admin_id = get_data("admin_id", "").strip()
     if admin_id and str(user_id) == str(admin_id):
@@ -151,13 +151,14 @@ def is_strict_admin(user_id):
 
 
 def get_target_group(msg):
+    # মেসেজটি যদি গ্রুপ থেকে আসে, সাথে সাথে গ্রুপ আইডি সেভ হবে
     if msg.chat.type in ["group", "supergroup"]:
+        set_data("group_id", str(msg.chat.id))
         return msg.chat.id
     saved = get_data("group_id", "").strip()
     return int(saved) if saved else None
 
 
-# অননুমোদিত ইউজার কোনো কমান্ড দিলে হ্যান্ডেল করা
 def reject_unauthorized(msg):
     if msg.chat.type in ["group", "supergroup"]:
         try:
@@ -184,39 +185,66 @@ def run_telegram_bot():
 
         admin_id_val = get_data("admin_id", "").strip()
 
-        # ১. সাধারণ মেম্বারদের জন্য কমান্ড (তারা অ্যাডমিন টুলস দেখতেই পাবে না)
+        admin_commands = [
+            BotCommand("clean", "চ্যাট ডিলিট করা (/clean 30)"),
+            BotCommand("remove", "মেম্বার রিমুভ / ব্যান (রিপ্লাই দিয়ে)"),
+            BotCommand("unban", "আনব্যান করা (/unban আইডি)"),
+            BotCommand("mute", "মিউট করা (/mute 10)"),
+            BotCommand("unmute", "মিউট খুলে দেওয়া"),
+            BotCommand("say", "গ্রুপে বার্তা পাঠানো (/say টেক্সট)"),
+            BotCommand("id", "আইডি দেখা ও গ্রুপ লিংক করা"),
+        ]
+
+        # ১. সাধারণ মেম্বারদের মেনু
         try:
             current_bot.set_my_commands(
                 [
                     BotCommand("start", "বট শুরু করুন"),
-                    BotCommand("id", "নিজের চ্যাট আইডি দেখুন"),
+                    BotCommand("id", "আইডি দেখুন"),
                 ],
                 scope=BotCommandScopeDefault(),
             )
-        except Exception as e:
-            print("Default command register error:", e)
+        except:
+            pass
 
-        # ২. শুধুমাত্র আসল অ্যাডমিনের জন্য এক্সক্লুসিভ কমান্ড লিস্ট (স্ক্রিনে ভেসে উঠবে)
+        # ২. গ্রুপে অ্যাডমিনদের জন্য মেনু (গ্রুপে / চাপলেই কমান্ড ভেসে উঠবে)
+        try:
+            current_bot.set_my_commands(
+                admin_commands, scope=BotCommandScopeAllChatAdministrators()
+            )
+        except:
+            pass
+
+        # ৩. ইনবক্সে শুধু আসল অ্যাডমিনের জন্য মেনু
         if admin_id_val and admin_id_val.isdigit():
             try:
                 current_bot.set_my_commands(
-                    [
-                        BotCommand(
-                            "clean", "গ্রুপ চ্যাট ডিলিট করা (/clean 30)"
-                        ),
-                        BotCommand(
-                            "remove", "মেম্বার রিমুভ / ব্যান (রিপ্লাই দিয়ে)"
-                        ),
-                        BotCommand("unban", "আনব্যান করা (/unban আইডি)"),
-                        BotCommand("mute", "মিউট করা (/mute 10)"),
-                        BotCommand("unmute", "মিউট খুলে দেওয়া"),
-                        BotCommand("say", "গ্রুপে বার্তা পাঠানো (/say টেক্সট)"),
-                        BotCommand("id", "আইডি দেখা"),
-                    ],
+                    admin_commands,
                     scope=BotCommandScopeChat(chat_id=int(admin_id_val)),
                 )
-            except Exception as e:
-                print("Admin command register error:", e)
+            except:
+                pass
+
+        # গ্রুপ ও ইউজার আইডি চেক করার কমান্ড
+        @current_bot.message_handler(commands=["id", "myid", "setgroup"])
+        def get_my_id(msg):
+            # গ্রুপে দিলে গ্রুপ আইডি অটো সেভ
+            if msg.chat.type in ["group", "supergroup"]:
+                set_data("group_id", str(msg.chat.id))
+                current_bot.reply_to(
+                    msg,
+                    f"👤 আপনার আইডি: `{msg.from_user.id}`\n"
+                    f"👥 এই গ্রুপের আইডি: `{msg.chat.id}`\n\n"
+                    f"✅ **এই গ্রুপটি বটের মেমোরিতে পার্মানেন্ট সেভ হয়ে গেছে!**\n"
+                    f"এখন আপনি ইনবক্স থেকেও `/clean` বা `/say` দিয়ে এই গ্রুপ নিয়ন্ত্রণ করতে পারবেন।",
+                    parse_mode="Markdown",
+                )
+            else:
+                current_bot.reply_to(
+                    msg,
+                    f"👤 আপনার টেলিগ্রাম চ্যাট আইডি হলো:\n`{msg.from_user.id}`\n\n(গ্রুপ লিংক করতে গ্রুপে গিয়ে একবার `/id` দিন)",
+                    parse_mode="Markdown",
+                )
 
         # ১. চ্যাট ডিলিট কমান্ড (/clean বা /purge)
         @current_bot.message_handler(commands=["clean", "purge"])
@@ -227,7 +255,10 @@ def run_telegram_bot():
 
             target_chat = get_target_group(msg)
             if not target_chat:
-                current_bot.reply_to(msg, "⚠️ কোনো গ্রুপ শনাক্ত করা যায়নি।")
+                current_bot.reply_to(
+                    msg,
+                    "⚠️ কোনো গ্রুপ লিংক করা নেই!\n\n👉 **সমাধান:** আপনার গ্রুপে গিয়ে একবার `/id` লিখুন। তাহলে বট গ্রুপটিকে চিনে রাখবে।",
+                )
                 return
 
             parts = msg.text.split()
@@ -236,14 +267,28 @@ def run_telegram_bot():
             )
             count = min(count, 100)
 
-            try:
-                current_bot.delete_message(msg.chat.id, msg.message_id)
-            except:
-                pass
+            # গ্রুপের লাইভ মেসেজ আইডি ট্র্যাক করা
+            if msg.chat.type == "private":
+                try:
+                    probe = current_bot.send_message(
+                        target_chat, "🧹 চ্যাট ডিলিট প্রসেস শুরু হচ্ছে..."
+                    )
+                    base_id = probe.message_id
+                except Exception as e:
+                    current_bot.reply_to(
+                        msg,
+                        f"⚠️ গ্রুপে মেসেজ পাঠাতে পারছে না। বট কি গ্রুপে Admin? এরর: {e}",
+                    )
+                    return
+            else:
+                base_id = msg.message_id
+                try:
+                    current_bot.delete_message(msg.chat.id, msg.message_id)
+                except:
+                    pass
 
             deleted = 0
-            base_id = msg.message_id
-            for mid in range(base_id, base_id - count - 15, -1):
+            for mid in range(base_id, base_id - count - 35, -1):
                 try:
                     current_bot.delete_message(target_chat, mid)
                     deleted += 1
@@ -252,16 +297,21 @@ def run_telegram_bot():
                 except:
                     continue
 
-            notice = current_bot.send_message(
-                target_chat, f"🧹 সফলভাবে {deleted}টি মেসেজ মুছে ফেলা হয়েছে।"
-            )
-            time.sleep(3)
-            try:
-                current_bot.delete_message(target_chat, notice.message_id)
-            except:
-                pass
+            if msg.chat.type == "private":
+                current_bot.reply_to(
+                    msg, f"✅ গ্রুপ থেকে সফলভাবে {deleted}টি মেসেজ মুছে ফেলা হয়েছে।"
+                )
+            else:
+                notice = current_bot.send_message(
+                    target_chat, f"🧹 সফলভাবে {deleted}টি মেসেজ মুছে ফেলা হয়েছে।"
+                )
+                time.sleep(3)
+                try:
+                    current_bot.delete_message(target_chat, notice.message_id)
+                except:
+                    pass
 
-        # ২. মেসেজ ডিলিট (/del রিপ্লাই দিয়ে)
+        # ২. সিঙ্গেল মেসেজ ডিলিট (/del)
         @current_bot.message_handler(commands=["del", "delete"])
         def cmd_del(msg):
             if not is_strict_admin(msg.from_user.id):
@@ -276,7 +326,7 @@ def run_telegram_bot():
                 except:
                     pass
 
-        # ৩. মেম্বার রিমুভ / ব্যান (/remove বা /ban)
+        # ৩. মেম্বার রিমুভ / ব্যান
         @current_bot.message_handler(commands=["remove", "ban", "kick"])
         def cmd_ban(msg):
             if not is_strict_admin(msg.from_user.id):
@@ -284,6 +334,9 @@ def run_telegram_bot():
                 return
             target_chat = get_target_group(msg)
             if not target_chat:
+                current_bot.reply_to(
+                    msg, "⚠️ গ্রুপ লিংক করা নেই। গ্রুপে গিয়ে `/id` দিন।"
+                )
                 return
 
             target_user_id = None
@@ -304,6 +357,10 @@ def run_telegram_bot():
                         target_chat,
                         f"🚫 {target_name} কে গ্রুপ থেকে রিমুভ/ব্যান করা হয়েছে।",
                     )
+                    if msg.chat.type == "private":
+                        current_bot.reply_to(
+                            msg, f"✅ {target_name} কে ব্যান করা হয়েছে।"
+                        )
                 except Exception as e:
                     current_bot.reply_to(msg, f"ব্যর্থ হয়েছে: {e}")
             else:
@@ -311,7 +368,7 @@ def run_telegram_bot():
                     msg, "ব্যবহার: ইউজারের মেসেজে রিপ্লাই দিয়ে `/remove` লিখুন।"
                 )
 
-        # ৪. আনব্যান কমান্ড (/unban)
+        # ৪. আনব্যান কমান্ড
         @current_bot.message_handler(commands=["unban"])
         def cmd_unban(msg):
             if not is_strict_admin(msg.from_user.id):
@@ -331,7 +388,7 @@ def run_telegram_bot():
                 except Exception as e:
                     current_bot.reply_to(msg, f"ব্যর্থ: {e}")
 
-        # ৫. মিউট কমান্ড (/mute 10)
+        # ৫. মিউট কমান্ড
         @current_bot.message_handler(commands=["mute"])
         def cmd_mute(msg):
             if not is_strict_admin(msg.from_user.id):
@@ -361,7 +418,7 @@ def run_telegram_bot():
                 except Exception as e:
                     current_bot.reply_to(msg, f"ব্যর্থ: {e}")
 
-        # ৬. আনমিউট কমান্ড (/unmute)
+        # ৬. আনমিউট কমান্ড
         @current_bot.message_handler(commands=["unmute"])
         def cmd_unmute(msg):
             if not is_strict_admin(msg.from_user.id):
@@ -388,35 +445,42 @@ def run_telegram_bot():
                 except Exception as e:
                     current_bot.reply_to(msg, f"ব্যর্থ: {e}")
 
-        # ৭. বট দিয়ে বার্তা পাঠানো (/say টেক্সট)
+        # ৭. ইনবক্স থেকে গ্রুপে মেসেজ পাঠানো (/say)
         @current_bot.message_handler(commands=["say", "broadcast"])
         def cmd_say(msg):
             if not is_strict_admin(msg.from_user.id):
                 reject_unauthorized(msg)
                 return
             target_chat = get_target_group(msg)
+            if not target_chat:
+                current_bot.reply_to(
+                    msg, "⚠️ কোনো গ্রুপ লিংক করা নেই। গ্রুপে গিয়ে `/id` লিখুন।"
+                )
+                return
+
             parts = msg.text.split(maxsplit=1)
-            if len(parts) > 1 and target_chat:
-                current_bot.send_message(target_chat, parts[1])
+            if len(parts) > 1:
+                text_to_send = parts[1]
+                try:
+                    current_bot.send_message(target_chat, text_to_send)
+                    if msg.chat.type == "private":
+                        current_bot.reply_to(
+                            msg, "✅ গ্রুপে মেসেজ সফলভাবে পাঠানো হয়েছে!"
+                        )
+                except Exception as e:
+                    current_bot.reply_to(msg, f"মেসেজ পাঠাতে ব্যর্থ: {e}")
 
-        # ৮. আইডি দেখা
-        @current_bot.message_handler(commands=["id", "myid"])
-        def get_my_id(msg):
-            current_bot.reply_to(
-                msg,
-                f"👤 আপনার টেলিগ্রাম চ্যাট আইডি হলো:\n`{msg.from_user.id}`\n\n(এটি কপি করে ওয়েব প্যানেলে দিন)",
-                parse_mode="Markdown",
-            )
-
-        # ৯. Start কমান্ড (মুসলিম স্টাইল)
+        # ৮. Start কমান্ড
         @current_bot.message_handler(commands=["start"])
         def send_welcome(msg):
+            if msg.chat.type in ["group", "supergroup"]:
+                set_data("group_id", str(msg.chat.id))
             current_bot.reply_to(
                 msg,
                 "👋 আসসালামু আলাইকুম! আমি VENOM TOPUP AI।\nআপনাকে কীভাবে সাহায্য করতে পারি বলুন?",
             )
 
-        # ১০. সাধারণ মেসেজ ও চ্যাট হ্যান্ডলার
+        # ৯. সাধারণ চ্যাট ও মডারেশন
         @current_bot.message_handler(func=lambda msg: True)
         def handle_messages(msg):
             if not msg.text:
@@ -431,34 +495,6 @@ def run_telegram_bot():
 
             # ইনবক্স চ্যাট
             if chat_type == "private":
-                # অ্যাডমিন ইনবক্সে ডিলিট করতে বললে শুধুমাত্র অ্যাডমিনের জন্য এক্সিকিউট হবে
-                if is_strict_admin(user.id):
-                    t_lower = user_text.lower()
-                    if (
-                        "delete" in t_lower
-                        or "ডিলিট" in t_lower
-                        or "clean" in t_lower
-                    ):
-                        target_chat = get_target_group(msg)
-                        if target_chat:
-                            count = 30
-                            deleted = 0
-                            for mid in range(
-                                msg.message_id, msg.message_id - 100, -1
-                            ):
-                                try:
-                                    current_bot.delete_message(target_chat, mid)
-                                    deleted += 1
-                                    if deleted >= count:
-                                        break
-                                except:
-                                    continue
-                            current_bot.reply_to(
-                                msg,
-                                f"✅ গ্রুপ থেকে শেষ {deleted}টি মেসেজ মুছে দেওয়া হয়েছে।",
-                            )
-                            return
-
                 cached_ans = find_cached_answer(user_text)
                 if cached_ans:
                     current_bot.reply_to(msg, cached_ans)
@@ -467,7 +503,7 @@ def run_telegram_bot():
                 site_info = fetch_site_live_context()
                 ai_prompt = f"""
                 You are a polite, helpful customer support agent for 'Venom Topup' (Bangladesh).
-                CRITICAL RULE: NEVER greet with 'নমস্কার' or non-Islamic greetings. ALWAYS greet with 'আসসালামু আলাইকুম', 'হ্যালো' or 'Hi'.
+                CRITICAL RULE: NEVER greet with 'নমস্কার'. ALWAYS greet with 'আসসালামু আলাইকুম', 'হ্যালো' or 'Hi'.
                 Here is our LIVE STORE DATA from our website:
                 {site_info}
 
@@ -599,16 +635,20 @@ HTML_CODE = """
                     <input type="text" name="bot_token" class="form-control bg-dark text-white" value="{{ bot_token }}">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label text-warning">2. Admin Chat ID (একমাত্র অনুমোদিত আইডি):</label>
+                    <label class="form-label text-warning">2. Admin Chat ID:</label>
                     <input type="text" name="admin_id" class="form-control bg-dark text-white" value="{{ admin_id }}" placeholder="বটে /id লিখে আইডি পাবেন">
-                    <small class="text-secondary">এই আইডি ছাড়া অন্য কেউ কোনো কমান্ড দিতে পারবে না।</small>
                 </div>
                 <div class="mb-3">
-                    <label class="form-label text-warning">3. Website Live Context URL:</label>
+                    <label class="form-label text-warning">3. Target Group ID:</label>
+                    <input type="text" name="group_id" class="form-control bg-dark text-white" value="{{ group_id }}" placeholder="-100xxxxxxxxx">
+                    <small class="text-secondary">গ্রুপে /id লিখলে এটি নিজে নিজেই বসে যায়।</small>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label text-warning">4. Website Live Context URL:</label>
                     <input type="url" name="site_context_url" class="form-control bg-dark text-white" value="{{ site_context_url }}">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label text-warning">4. Gemini API Keys (মেইন ব্রেন):</label>
+                    <label class="form-label text-warning">5. Gemini API Keys (মেইন ব্রেন):</label>
                     <textarea name="gemini_keys" rows="4" class="form-control bg-dark text-white">{{ gemini_keys }}</textarea>
                 </div>
                 <button type="submit" class="btn btn-info w-100 fw-bold py-2">💾 Save & Sync</button>
@@ -626,6 +666,7 @@ def index():
         HTML_CODE,
         bot_token=get_data("bot_token", DEFAULT_BOT_TOKEN),
         admin_id=get_data("admin_id", ""),
+        group_id=get_data("group_id", ""),
         site_context_url=get_data(
             "site_context_url", "https://www.venomtopup.shop/ai_context.php"
         ),
@@ -638,6 +679,7 @@ def index():
 def save():
     set_data("bot_token", request.form.get("bot_token", "").strip())
     set_data("admin_id", request.form.get("admin_id", "").strip())
+    set_data("group_id", request.form.get("group_id", "").strip())
     set_data(
         "site_context_url", request.form.get("site_context_url", "").strip()
     )
