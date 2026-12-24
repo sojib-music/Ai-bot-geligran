@@ -11,7 +11,6 @@ ADMIN_PASSWORD = "admin"
 
 app = Flask(__name__)
 app.secret_key = "super_secret_bot_key_12345"
-
 DB_FILE = "settings.db"
 
 
@@ -54,7 +53,7 @@ def set_config(key, value):
         conn.commit()
         conn.close()
     except Exception as e:
-        print("DB error:", e)
+        print("DB Error:", e)
 
 
 current_bot = None
@@ -76,7 +75,7 @@ def call_gemini(prompt):
                 generation_config={"response_mime_type": "application/json"},
             )
             return response.text
-        except Exception as e:
+        except Exception:
             continue
     return None
 
@@ -93,15 +92,52 @@ def run_telegram_bot():
         is_running = True
         URL_REGEX = r"(https?://\S+|t\.me/\S+|www\.\S+)"
 
+        # ১. বটের ইনবক্সে /start দিলে উত্তর দেবে
+        @current_bot.message_handler(commands=["start"])
+        def handle_start(msg):
+            current_bot.reply_to(
+                msg,
+                "✅ আসসালামু আলাইকুম! আমি সম্পূর্ণ সক্রিয় আছি। আমাকে গ্রুপে অ্যাডমিন হিসেবে যুক্ত করুন।",
+            )
+
+        # ২. গ্রুপ এবং ইনবক্সের মেসেজ হ্যান্ডলার
         @current_bot.message_handler(func=lambda msg: True)
         def handle_all_messages(msg):
-            if msg.chat.type not in ["group", "supergroup"] or not msg.text:
+            if not msg.text:
                 return
 
             user_text = msg.text
             user = msg.from_user
+            chat_type = msg.chat.type
+
+            # ইনবক্সে টেস্ট মেসেজ দিলে AI সাধারণ উত্তর দেবে
+            if chat_type == "private":
+                prompt = f"""
+                User said: "{user_text}". 
+                Reply politely and smartly in Bengali as an AI assistant.
+                Format JSON: {{"reply": "your text"}}
+                """
+                res = call_gemini(prompt)
+                if res:
+                    try:
+                        reply = json.loads(res).get("reply")
+                        if reply:
+                            current_bot.reply_to(msg, reply)
+                    except:
+                        current_bot.reply_to(
+                            msg, "বট সচল আছে! (AI কানেক্টেড)"
+                        )
+                else:
+                    current_bot.reply_to(
+                        msg,
+                        "বট সচল আছে! তবে কোনো Gemini API Key পাওয়া যায়নি। ওয়েব প্যানেল থেকে Key যোগ করুন।",
+                    )
+                return
+
+            # --- নিচের অংশ শুধু গ্রুপের জন্য ---
             admin_id = get_config("admin_id")
 
+            # সরাসরি লিংক পেলে ডিলিট
             if re.search(URL_REGEX, user_text):
                 try:
                     current_bot.delete_message(msg.chat.id, msg.message_id)
@@ -109,11 +145,12 @@ def run_telegram_bot():
                     pass
                 return
 
+            # গ্রুপের জন্য AI ব্রেন
             brain_prompt = f"""
             You are an advanced AI moderator for a Telegram group.
             Analyze this message: "{user_text}"
             Decide intent:
-            1. "REPORT": Facing issue, bug, scam, topup problem, payment delay, help/moderator needed.
+            1. "REPORT": User is facing an issue, complaint, bug, scam, topup problem, payment delay, help/moderator needed.
             2. "VIOLATION": Abusive slangs/gali (Bengali/English), sponsor/links, illegal buying/selling, diamond topup promotions.
             3. "GENERAL": Normal group chit-chat, friendly conversation.
 
@@ -135,6 +172,7 @@ def run_telegram_bot():
                         current_bot.delete_message(msg.chat.id, msg.message_id)
                     except:
                         pass
+
                     if admin_id:
                         admin_alert = (
                             f"🚨 **নতুন সমস্যা সনাক্ত হয়েছে!**\n\n"
@@ -167,14 +205,17 @@ def run_telegram_bot():
                 pass
 
         current_bot.infinity_polling()
+
     except Exception as e:
-        print("Bot start error:", e)
+        print("Bot polling error:", e)
         is_running = False
 
 
 def start_bot_thread():
     threading.Thread(target=run_telegram_bot, daemon=True).start()
 
+
+# ================= ওয়েব অ্যাডমিন প্যানেল UI =================
 
 HTML_DASHBOARD = """
 <!DOCTYPE html>
@@ -194,11 +235,7 @@ HTML_DASHBOARD = """
     <div class="container" style="max-width: 650px;">
         <div class="card p-4 shadow-lg">
             <h3 class="text-center text-info mb-3">🤖 Bot Web Admin Panel</h3>
-            <p class="text-center text-secondary small mb-4">সব ব্রেন ভেতরে সেট করা আছে। শুধু নিচের তথ্যগুলো দিন।</p>
-            
-            {% if msg %}
-            <div class="alert alert-success">{{ msg }}</div>
-            {% endif %}
+            {% if msg %}<div class="alert alert-success">{{ msg }}</div>{% endif %}
 
             <div class="mb-3 text-center">
                 {% if is_running %}
@@ -211,25 +248,19 @@ HTML_DASHBOARD = """
             <form method="POST" action="/save">
                 <div class="mb-3">
                     <label class="form-label text-warning">1. Telegram Bot Token:</label>
-                    <input type="text" name="bot_token" class="form-control" value="{{ bot_token }}" placeholder="123456789:ABCdefGhI..." required>
+                    <input type="text" name="bot_token" class="form-control" value="{{ bot_token }}" required>
                 </div>
-
                 <div class="mb-3">
                     <label class="form-label text-warning">2. Admin Telegram Chat ID:</label>
-                    <input type="text" name="admin_id" class="form-control" value="{{ admin_id }}" placeholder="আপনার নিউমেরিক আইডি" required>
+                    <input type="text" name="admin_id" class="form-control" value="{{ admin_id }}" required>
                 </div>
-
                 <div class="mb-3">
                     <label class="form-label text-warning">3. Gemini API Keys (আনলিমিটেড):</label>
-                    <textarea name="gemini_keys" rows="5" class="form-control" placeholder="প্রতি লাইনে ১টি করে যত খুশি Gemini API Key দিন...">{{ gemini_keys }}</textarea>
-                    <small class="text-secondary">প্রতি লাইনে ১টি করে দিন। একটি শেষ হলে পরেরটি অটো চলবে।</small>
+                    <textarea name="gemini_keys" rows="4" class="form-control" placeholder="প্রতি লাইনে ১টি করে দিন...">{{ gemini_keys }}</textarea>
                 </div>
-
                 <button type="submit" class="btn btn-info w-100 fw-bold py-2">💾 Save & Restart Bot</button>
             </form>
-            <div class="text-center mt-3">
-                <a href="/logout" class="text-danger small text-decoration-none">Log out</a>
-            </div>
+            <div class="text-center mt-3"><a href="/logout" class="text-danger small text-decoration-none">Log out</a></div>
         </div>
     </div>
 </body>
@@ -251,7 +282,6 @@ HTML_LOGIN = """
         {% if error %}<div class="alert alert-danger p-2 small">{{ error }}</div>{% endif %}
         <form method="POST" action="/login">
             <div class="mb-3">
-                <label class="small text-secondary">Password:</label>
                 <input type="password" name="password" class="form-control bg-dark text-white" placeholder="admin" required>
             </div>
             <button class="btn btn-info w-100">Login</button>
@@ -290,12 +320,10 @@ def logout():
     return redirect("/")
 
 
-# GET এবং POST দুই মেথডেই সেভ হ্যান্ডেল করবে (যাতে ব্রাউজারে কখনো 502/405 না আসে)
 @app.route("/save", methods=["GET", "POST"])
 def save():
     if request.method == "GET":
         return redirect("/")
-
     if not session.get("logged_in"):
         return redirect("/")
 
@@ -316,6 +344,5 @@ def save():
 
 if __name__ == "__main__":
     start_bot_thread()
-    # Render-এর দেওয়া ডায়নামিক পোর্টে রান করা
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
