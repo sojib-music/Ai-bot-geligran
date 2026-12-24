@@ -1,34 +1,73 @@
 import json
 import os
 import re
+import sqlite3
 import threading
-from flask import Flask, redirect, render_template_string, request, session
+from flask import Flask, redirect, render_template_string, request
 import google.generativeai as genai
 import telebot
 
-# ================= সরাসরি সেট করা কনফিগ =================
-# আপনার স্ক্রিনশট থেকে নেওয়া বটের টোকেন
+# আপনার বটের টোকেন ডিফল্ট দেওয়া আছে
 DEFAULT_BOT_TOKEN = "9288527328:AAEPUD6cRVth3LA_tLq_et9cbktt9Tqdtc8"
-ADMIN_PASSWORD = "admin"
-# =======================================================
 
 app = Flask(__name__)
-app.secret_key = "secret_key_venom_bot_99"
+DB_FILE = "bot_storage.db"
 
-# মেমোরি কনফিগ
-CONFIG = {
-    "bot_token": DEFAULT_BOT_TOKEN,
-    "admin_id": "",  # ওয়েব প্যানেল থেকে আপনার টেলিগ্রাম আইডি দেবেন
-    "gemini_keys": "",  # ওয়েব প্যানেল থেকে জেমিনি কি দেবেন
-}
+
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)"""
+    )
+    conn.commit()
+    conn.close()
+
+
+init_db()
+
+
+def get_data(key, default=""):
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT value FROM config WHERE key=?", (key,))
+        row = c.fetchone()
+        conn.close()
+        return row[0] if row else default
+    except:
+        return default
+
+
+def set_data(key, value):
+    try:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
+            (key, value),
+        )
+        conn.commit()
+        conn.close()
+    except:
+        pass
+
 
 current_bot = None
 is_running = False
 
+# ৩.১ ফ্ল্যাশ মডেল অগ্রাধিকার হিসেবে সেট করা
+PREFERRED_MODELS = [
+    "gemini-3.1-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-1.5-flash",
+]
 
-# AI ইঞ্জিন
-def call_gemini(prompt):
-    raw_keys = CONFIG["gemini_keys"]
+
+# Gemini 3.1 Flash AI ইঞ্জিন
+def ask_gemini(prompt):
+    raw_keys = get_data("gemini_keys", "")
     keys = [k.strip() for k in raw_keys.split("\n") if k.strip()]
     if not keys:
         return None
@@ -36,22 +75,22 @@ def call_gemini(prompt):
     for key in keys:
         try:
             genai.configure(api_key=key)
-            model = genai.GenerativeModel("gemini-1.5-flash")
-            response = model.generate_content(
-                prompt,
-                generation_config={"response_mime_type": "application/json"},
-            )
-            return response.text
+            for model_name in PREFERRED_MODELS:
+                try:
+                    model = genai.GenerativeModel(model_name)
+                    response = model.generate_content(prompt)
+                    if response and response.text:
+                        return response.text
+                except:
+                    continue
         except:
             continue
     return None
 
 
-# টেলিগ্রাম বট ইঞ্জিন
 def run_telegram_bot():
     global current_bot, is_running
-    token = CONFIG["bot_token"].strip()
-
+    token = get_data("bot_token", DEFAULT_BOT_TOKEN).strip()
     if not token:
         is_running = False
         return
@@ -59,20 +98,27 @@ def run_telegram_bot():
     try:
         current_bot = telebot.TeleBot(token)
         is_running = True
-        print(">>> Bot successfully started polling! <<<")
 
-        # ১. ইনবক্সে /start দিলে সাথে সাথে রিপ্লাই দেবে
+        # ১. নিজের আইডি জানার কমান্ড
+        @current_bot.message_handler(commands=["id", "myid"])
+        def get_my_id(msg):
+            current_bot.reply_to(
+                msg,
+                f"👤 আপনার টেলিগ্রাম চ্যাট আইডি হলো:\n`{msg.from_user.id}`\n\n(এটি কপি করে ওয়েব প্যানেলে Admin ID বক্সে দিন)",
+                parse_mode="Markdown",
+            )
+
+        # ২. Start কমান্ড
         @current_bot.message_handler(commands=["start"])
         def send_welcome(msg):
             current_bot.reply_to(
                 msg,
-                "✅ আসসালামু আলাইকুম! VENOM TOPUP AI সফলভাবে চালু হয়েছে এবং সক্রিয় আছে!\n\n"
-                "আমাকে আপনার গ্রুপে অ্যাডমিন হিসেবে যুক্ত করুন।",
+                "👋 আসসালামু আলাইকুম! আমি VENOM TOPUP AI (Powered by Gemini 3.1 Flash)।\nআপনাকে কীভাবে সাহায্য করতে পারি?",
             )
 
-        # ২. সাধারণ সব মেসেজ হ্যান্ডলার (গ্রুপ ও ইনবক্স)
+        # ৩. সব মেসেজ হ্যান্ডলার
         @current_bot.message_handler(func=lambda msg: True)
-        def handle_all_messages(msg):
+        def handle_messages(msg):
             if not msg.text:
                 return
 
@@ -80,27 +126,27 @@ def run_telegram_bot():
             user = msg.from_user
             chat_type = msg.chat.type
 
-            # ইনবক্সে কথা বললে AI উত্তর দেবে
+            # ইনবক্সে স্বাভাবিক মানুষের মতো চ্যাট (Gemini 3.1 Flash দিয়ে)
             if chat_type == "private":
-                res = call_gemini(
-                    f'Reply politely in Bengali to: "{user_text}". Format JSON: {{"reply": "your text"}}'
-                )
-                if res:
-                    try:
-                        reply = json.loads(res).get("reply")
-                        if reply:
-                            current_bot.reply_to(msg, reply)
-                            return
-                    except:
-                        pass
-                current_bot.reply_to(
-                    msg, f"আমি আপনার মেসেজ পেয়েছি: '{user_text}'"
-                )
+                ai_prompt = f"""
+                You are a very friendly, natural, human-like customer support agent for "Venom Topup".
+                Talk like a real, polite Bangladeshi person in natural, sweet Bengali. Do NOT sound like a robot.
+                User: "{user_text}"
+                Reply:
+                """
+                reply = ask_gemini(ai_prompt)
+                if reply:
+                    current_bot.reply_to(msg, reply.strip())
+                else:
+                    current_bot.reply_to(
+                        msg,
+                        "⚠️ আমার AI ব্রেন এখনো অফ আছে। দয়া করে ওয়েব প্যানেলে Gemini API Key বসান।",
+                    )
                 return
 
-            # --- গ্রুপ লজিক ---
+            # --- গ্রুপের মডারেশন লজিক ---
             URL_REGEX = r"(https?://\S+|t\.me/\S+|www\.\S+)"
-            # লিংক পেলে মুছে ফেলবে
+            # গ্রুপে লিংক দিলে মুছে ফেলবে
             if re.search(URL_REGEX, user_text):
                 try:
                     current_bot.delete_message(msg.chat.id, msg.message_id)
@@ -108,112 +154,118 @@ def run_telegram_bot():
                     pass
                 return
 
-            # গ্রুপের AI ব্রেন
+            # গ্রুপে সমস্যা / গালি / সাধারণ চ্যাট যাচাই
             brain_prompt = f"""
-            You are an advanced AI moderator for Telegram group.
-            Analyze message: "{user_text}"
-            Decide intent:
-            1. "REPORT": User facing problem, complaint, bug, scam, topup problem, payment delay, needing help/admin.
-            2. "VIOLATION": Gali/slangs, link/sponsor, unauthorized diamond selling.
-            3. "GENERAL": Casual friendly talk.
-            Format JSON ONLY: {{"category": "REPORT" or "VIOLATION" or "GENERAL", "reply": "Bengali reply if GENERAL"}}
-            """
+            You are an advanced AI moderator for Telegram group 'VENOM TOPUP'.
+            User message: "{user_text}"
 
-            res = call_gemini(brain_prompt)
+            Classify into:
+            1. "REPORT": User is facing problem, delay, payment issue, scam complaint, asking admin/help.
+            2. "VIOLATION": Gali/abusive words, unauthorized buy/sell, diamond topup promotions.
+            3. "GENERAL": Normal group talk/questions.
+
+            Respond ONLY in strict JSON:
+            {{"category": "REPORT" or "VIOLATION" or "GENERAL", "reply": "If GENERAL, write a warm, friendly human Bengali reply. Else leave empty"}}
+            """
+            res = ask_gemini(brain_prompt)
             if not res:
                 return
 
             try:
-                data = json.loads(res)
-                cat = data.get("category")
-                reply = data.get("reply")
+                clean_json = re.search(r"\{.*\}", res, re.DOTALL)
+                if clean_json:
+                    data = json.loads(clean_json.group())
+                    cat = data.get("category")
+                    ai_reply = data.get("reply")
 
-                if cat == "REPORT":
-                    try:
-                        current_bot.delete_message(msg.chat.id, msg.message_id)
-                    except:
-                        pass
-
-                    admin_id = CONFIG["admin_id"].strip()
-                    if admin_id:
-                        admin_alert = (
-                            f"🚨 **নতুন সমস্যা সনাক্ত হয়েছে!**\n\n"
-                            f"👤 ইউজার: {user.first_name} (@{user.username})\n"
-                            f"🆔 আইডি: `{user.id}`\n"
-                            f"💬 মেসেজ: {user_text}"
-                        )
+                    # সমস্যা বা রিপোর্ট হলে
+                    if cat == "REPORT":
                         try:
-                            current_bot.send_message(
-                                int(admin_id), admin_alert, parse_mode="Markdown"
+                            current_bot.delete_message(
+                                msg.chat.id, msg.message_id
                             )
                         except:
                             pass
 
-                    current_bot.send_message(
-                        msg.chat.id,
-                        f"ধন্যবাদ {user.first_name}, আপনার সমস্যাটি সনাক্ত করা হয়েছে এবং পর্যালোচনায় (Under Review) আছে।",
-                    )
+                        admin_id = get_data("admin_id", "")
+                        if admin_id:
+                            admin_alert = (
+                                f"🚨 **গ্রুপে নতুন রিপোর্ট এসেছে!**\n\n"
+                                f"👤 ইউজার: {user.first_name} (@{user.username})\n"
+                                f"🆔 আইডি: `{user.id}`\n"
+                                f"💬 সমস্যা: {user_text}"
+                            )
+                            try:
+                                current_bot.send_message(
+                                    int(admin_id),
+                                    admin_alert,
+                                    parse_mode="Markdown",
+                                )
+                            except:
+                                pass
 
-                elif cat == "VIOLATION":
-                    try:
-                        current_bot.delete_message(msg.chat.id, msg.message_id)
-                    except:
-                        pass
+                        current_bot.send_message(
+                            msg.chat.id,
+                            f"ধন্যবাদ {user.first_name}, আপনার সমস্যাটি সনাক্ত করা হয়েছে এবং অ্যাডমিনের কাছে পাঠানো হয়েছে। এটি পর্যালোচনায় (Under Review) আছে।",
+                        )
 
-                elif cat == "GENERAL" and reply:
-                    current_bot.reply_to(msg, reply)
+                    # ভায়োলেশন হলে ডিলিট
+                    elif cat == "VIOLATION":
+                        try:
+                            current_bot.delete_message(
+                                msg.chat.id, msg.message_id
+                            )
+                        except:
+                            pass
+
+                    # সাধারণ চ্যাট হলে মানুষের মতো উত্তর
+                    elif cat == "GENERAL" and ai_reply:
+                        current_bot.reply_to(msg, ai_reply)
             except:
                 pass
 
         current_bot.infinity_polling()
 
     except Exception as e:
-        print("Bot start error:", e)
+        print("Bot error:", e)
         is_running = False
 
 
-def start_bot_thread():
+def start_bot():
     threading.Thread(target=run_telegram_bot, daemon=True).start()
 
 
-# ================= ওয়েব অ্যাডমিন ড্যাশবোর্ড =================
-
-HTML_PAGE = """
+# ওয়েব ড্যাশবোর্ড
+HTML_CODE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Venom Bot Admin</title>
+    <title>Venom Bot Settings</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <style>body{background:#0f172a;color:#fff;} .card{background:#1e293b;border:1px solid #334155;border-radius:10px;}</style>
+    <style>body{background:#0f172a;color:#fff;} .card{background:#1e293b;border:1px solid #334155;border-radius:12px;}</style>
 </head>
 <body class="p-3 p-md-5">
     <div class="container" style="max-width: 600px;">
         <div class="card p-4 shadow">
-            <h3 class="text-center text-info mb-3">🤖 Venom Bot Dashboard</h3>
-            
-            <div class="text-center mb-3">
-                {% if is_running %}
-                <span class="badge bg-success p-2">🟢 Bot Active & Running</span>
-                {% else %}
-                <span class="badge bg-danger p-2">🔴 Bot Offline</span>
-                {% endif %}
-            </div>
+            <h3 class="text-center text-info mb-1">🤖 Venom Bot AI Dashboard</h3>
+            <p class="text-center text-secondary small mb-3">Powered by Gemini 3.1 Flash</p>
+            {% if is_running %}<div class="alert alert-success p-2 text-center">🟢 Bot Active & Running</div>{% endif %}
 
             <form method="POST" action="/save">
                 <div class="mb-3">
                     <label class="form-label text-warning">1. Telegram Bot Token:</label>
-                    <input type="text" name="bot_token" class="form-control bg-dark text-white" value="{{ config['bot_token'] }}" required>
+                    <input type="text" name="bot_token" class="form-control bg-dark text-white" value="{{ bot_token }}">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label text-warning">2. Admin Telegram Chat ID:</label>
-                    <input type="text" name="admin_id" class="form-control bg-dark text-white" value="{{ config['admin_id'] }}" placeholder="আপনার নিউমেরিক চ্যাট আইডি দিন">
+                    <label class="form-label text-warning">2. Admin Chat ID:</label>
+                    <input type="text" name="admin_id" class="form-control bg-dark text-white" value="{{ admin_id }}" placeholder="বটে /id লিখে আইডি পাবেন">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label text-warning">3. Gemini API Keys (প্রতি লাইনে ১টি):</label>
-                    <textarea name="gemini_keys" rows="4" class="form-control bg-dark text-white" placeholder="AIzaSy...">{{ config['gemini_keys'] }}</textarea>
+                    <label class="form-label text-warning">3. Gemini API Keys (মেইন ব্রেন):</label>
+                    <textarea name="gemini_keys" rows="4" class="form-control bg-dark text-white" placeholder="aistudio.google.com থেকে কি এনে প্রতি লাইনে ১টি করে দিন...">{{ gemini_keys }}</textarea>
                 </div>
-                <button type="submit" class="btn btn-info w-100 fw-bold">💾 Save Settings</button>
+                <button type="submit" class="btn btn-info w-100 fw-bold py-2">💾 Save & Connect Gemini 3.1 Flash</button>
             </form>
         </div>
     </div>
@@ -224,27 +276,32 @@ HTML_PAGE = """
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_PAGE, config=CONFIG, is_running=is_running)
+    return render_template_string(
+        HTML_CODE,
+        bot_token=get_data("bot_token", DEFAULT_BOT_TOKEN),
+        admin_id=get_data("admin_id", ""),
+        gemini_keys=get_data("gemini_keys", ""),
+        is_running=is_running,
+    )
 
 
-@app.route("/save", methods=["GET", "POST"])
+@app.route("/save", methods=["POST"])
 def save():
-    if request.method == "POST":
-        CONFIG["bot_token"] = request.form.get("bot_token", "").strip()
-        CONFIG["admin_id"] = request.form.get("admin_id", "").strip()
-        CONFIG["gemini_keys"] = request.form.get("gemini_keys", "").strip()
+    set_data("bot_token", request.form.get("bot_token", "").strip())
+    set_data("admin_id", request.form.get("admin_id", "").strip())
+    set_data("gemini_keys", request.form.get("gemini_keys", "").strip())
 
-        global current_bot
-        if current_bot:
-            try:
-                current_bot.stop_polling()
-            except:
-                pass
-        start_bot_thread()
+    global current_bot
+    if current_bot:
+        try:
+            current_bot.stop_polling()
+        except:
+            pass
+    start_bot()
     return redirect("/")
 
 
 if __name__ == "__main__":
-    start_bot_thread()
+    start_bot()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
