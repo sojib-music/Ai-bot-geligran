@@ -3,11 +3,12 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from flask import Flask, redirect, render_template_string, request
 import google.generativeai as genai
+import requests
 import telebot
 
-# আপনার বটের টোকেন ডিফল্ট দেওয়া আছে
 DEFAULT_BOT_TOKEN = "9288527328:AAEPUD6cRVth3LA_tLq_et9cbktt9Tqdtc8"
 
 app = Flask(__name__)
@@ -19,6 +20,15 @@ def init_db():
     c = conn.cursor()
     c.execute(
         """CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)"""
+    )
+    # জেনারেট হওয়া উত্তর সেভ রাখার মেমোরি টেবিল (Caching)
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS qa_cache (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_query TEXT UNIQUE,
+        ai_reply TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )"""
     )
     conn.commit()
     conn.close()
@@ -53,10 +63,53 @@ def set_data(key, value):
         pass
 
 
+# উত্তর ক্যাশে খোঁজা
+def find_cached_answer(query):
+    try:
+        clean_q = query.strip().lower()
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT ai_reply FROM qa_cache WHERE user_query=?", (clean_q,))
+        row = c.fetchone()
+        conn.close()
+        return row[0] if row else None
+    except:
+        return None
+
+
+# নতুন উত্তর ডাটাবেজে সেভ রাখা (স্মার্ট মেমোরি)
+def save_answer_to_cache(query, reply):
+    try:
+        clean_q = query.strip().lower()
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO qa_cache (user_query, ai_reply) VALUES (?, ?)",
+            (clean_q, reply),
+        )
+        conn.commit()
+        conn.close()
+    except:
+        pass
+
+
+# ওয়েবসাইট থেকে লাইভ কনটেক্সট ডাউনলোড
+def fetch_site_live_context():
+    site_url = get_data("site_context_url", "").strip()
+    if not site_url:
+        return "ওয়েবসাইট লাইভ লিংক দেওয়া হয়নি।"
+    try:
+        res = requests.get(site_url, timeout=5)
+        if res.status_code == 200:
+            return res.text[:3000]
+    except Exception as e:
+        print("Site fetch error:", e)
+    return "ওয়েবসাইট থেকে লাইভ ডাটা পাওয়া যায়নি।"
+
+
 current_bot = None
 is_running = False
 
-# ৩.১ ফ্ল্যাশ মডেল অগ্রাধিকার হিসেবে সেট করা
 PREFERRED_MODELS = [
     "gemini-3.1-flash",
     "gemini-3.1-flash-lite",
@@ -65,7 +118,6 @@ PREFERRED_MODELS = [
 ]
 
 
-# Gemini 3.1 Flash AI ইঞ্জিন
 def ask_gemini(prompt):
     raw_keys = get_data("gemini_keys", "")
     keys = [k.strip() for k in raw_keys.split("\n") if k.strip()]
@@ -99,24 +151,21 @@ def run_telegram_bot():
         current_bot = telebot.TeleBot(token)
         is_running = True
 
-        # ১. নিজের আইডি জানার কমান্ড
         @current_bot.message_handler(commands=["id", "myid"])
         def get_my_id(msg):
             current_bot.reply_to(
                 msg,
-                f"👤 আপনার টেলিগ্রাম চ্যাট আইডি হলো:\n`{msg.from_user.id}`\n\n(এটি কপি করে ওয়েব প্যানেলে Admin ID বক্সে দিন)",
+                f"👤 আপনার টেলিগ্রাম চ্যাট আইডি হলো:\n`{msg.from_user.id}`\n\n(এটি কপি করে ওয়েব প্যানেলে দিন)",
                 parse_mode="Markdown",
             )
 
-        # ২. Start কমান্ড
         @current_bot.message_handler(commands=["start"])
         def send_welcome(msg):
             current_bot.reply_to(
                 msg,
-                "👋 আসসালামু আলাইকুম! আমি VENOM TOPUP AI (Powered by Gemini 3.1 Flash)।\nআপনাকে কীভাবে সাহায্য করতে পারি?",
+                "👋 আসসালামু আলাইকুম! আমি VENOM TOPUP AI।\nআপনাকে কীভাবে সাহায্য করতে পারি বলুন?",
             )
 
-        # ৩. সব মেসেজ হ্যান্ডলার
         @current_bot.message_handler(func=lambda msg: True)
         def handle_messages(msg):
             if not msg.text:
@@ -126,27 +175,37 @@ def run_telegram_bot():
             user = msg.from_user
             chat_type = msg.chat.type
 
-            # ইনবক্সে স্বাভাবিক মানুষের মতো চ্যাট (Gemini 3.1 Flash দিয়ে)
+            # ১. পূর্বে সেভ হওয়া উত্তর আছে কিনা চেক (মেমোরি ক্যাশ)
+            cached_ans = find_cached_answer(user_text)
+
+            # ইনবক্স চ্যাট
             if chat_type == "private":
+                if cached_ans:
+                    current_bot.reply_to(msg, cached_ans)
+                    return
+
+                site_info = fetch_site_live_context()
                 ai_prompt = f"""
-                You are a very friendly, natural, human-like customer support agent for "Venom Topup".
-                Talk like a real, polite Bangladeshi person in natural, sweet Bengali. Do NOT sound like a robot.
-                User: "{user_text}"
-                Reply:
+                You are a very friendly customer support agent for 'Venom Topup'.
+                Here is our LIVE STORE DATA from our website:
+                {site_info}
+
+                User asked: "{user_text}"
+                Reply warmly and accurately in Bengali based on the live store data.
                 """
                 reply = ask_gemini(ai_prompt)
                 if reply:
-                    current_bot.reply_to(msg, reply.strip())
+                    reply_clean = reply.strip()
+                    save_answer_to_cache(user_text, reply_clean)
+                    current_bot.reply_to(msg, reply_clean)
                 else:
                     current_bot.reply_to(
-                        msg,
-                        "⚠️ আমার AI ব্রেন এখনো অফ আছে। দয়া করে ওয়েব প্যানেলে Gemini API Key বসান।",
+                        msg, "আমি আপনার মেসেজ পেয়েছি। শীঘ্রই উত্তর দিচ্ছি।"
                     )
                 return
 
-            # --- গ্রুপের মডারেশন লজিক ---
+            # ২. গ্রুপ ফিল্টারিং
             URL_REGEX = r"(https?://\S+|t\.me/\S+|www\.\S+)"
-            # গ্রুপে লিংক দিলে মুছে ফেলবে
             if re.search(URL_REGEX, user_text):
                 try:
                     current_bot.delete_message(msg.chat.id, msg.message_id)
@@ -154,9 +213,12 @@ def run_telegram_bot():
                     pass
                 return
 
-            # গ্রুপে সমস্যা / গালি / সাধারণ চ্যাট যাচাই
+            site_info = fetch_site_live_context()
             brain_prompt = f"""
             You are an advanced AI moderator for Telegram group 'VENOM TOPUP'.
+            Live website data:
+            {site_info}
+
             User message: "{user_text}"
 
             Classify into:
@@ -165,7 +227,7 @@ def run_telegram_bot():
             3. "GENERAL": Normal group talk/questions.
 
             Respond ONLY in strict JSON:
-            {{"category": "REPORT" or "VIOLATION" or "GENERAL", "reply": "If GENERAL, write a warm, friendly human Bengali reply. Else leave empty"}}
+            {{"category": "REPORT" or "VIOLATION" or "GENERAL", "reply": "If GENERAL, write a warm, friendly human Bengali reply based on live data. Else leave empty"}}
             """
             res = ask_gemini(brain_prompt)
             if not res:
@@ -178,7 +240,7 @@ def run_telegram_bot():
                     cat = data.get("category")
                     ai_reply = data.get("reply")
 
-                    # সমস্যা বা রিপোর্ট হলে
+                    # সমস্যা বা রিপোর্ট ডিটেক্ট হলে
                     if cat == "REPORT":
                         try:
                             current_bot.delete_message(
@@ -209,7 +271,6 @@ def run_telegram_bot():
                             f"ধন্যবাদ {user.first_name}, আপনার সমস্যাটি সনাক্ত করা হয়েছে এবং অ্যাডমিনের কাছে পাঠানো হয়েছে। এটি পর্যালোচনায় (Under Review) আছে।",
                         )
 
-                    # ভায়োলেশন হলে ডিলিট
                     elif cat == "VIOLATION":
                         try:
                             current_bot.delete_message(
@@ -218,8 +279,8 @@ def run_telegram_bot():
                         except:
                             pass
 
-                    # সাধারণ চ্যাট হলে মানুষের মতো উত্তর
                     elif cat == "GENERAL" and ai_reply:
+                        save_answer_to_cache(user_text, ai_reply)
                         current_bot.reply_to(msg, ai_reply)
             except:
                 pass
@@ -235,7 +296,6 @@ def start_bot():
     threading.Thread(target=run_telegram_bot, daemon=True).start()
 
 
-# ওয়েব ড্যাশবোর্ড
 HTML_CODE = """
 <!DOCTYPE html>
 <html>
@@ -249,7 +309,7 @@ HTML_CODE = """
     <div class="container" style="max-width: 600px;">
         <div class="card p-4 shadow">
             <h3 class="text-center text-info mb-1">🤖 Venom Bot AI Dashboard</h3>
-            <p class="text-center text-secondary small mb-3">Powered by Gemini 3.1 Flash</p>
+            <p class="text-center text-secondary small mb-3">Powered by Gemini 3.1 Flash with Memory & Live Site Sync</p>
             {% if is_running %}<div class="alert alert-success p-2 text-center">🟢 Bot Active & Running</div>{% endif %}
 
             <form method="POST" action="/save">
@@ -262,10 +322,15 @@ HTML_CODE = """
                     <input type="text" name="admin_id" class="form-control bg-dark text-white" value="{{ admin_id }}" placeholder="বটে /id লিখে আইডি পাবেন">
                 </div>
                 <div class="mb-3">
-                    <label class="form-label text-warning">3. Gemini API Keys (মেইন ব্রেন):</label>
-                    <textarea name="gemini_keys" rows="4" class="form-control bg-dark text-white" placeholder="aistudio.google.com থেকে কি এনে প্রতি লাইনে ১টি করে দিন...">{{ gemini_keys }}</textarea>
+                    <label class="form-label text-warning">3. Website Live Context URL:</label>
+                    <input type="url" name="site_context_url" class="form-control bg-dark text-white" value="{{ site_context_url }}" placeholder="https://www.venomtopup.shop/ai_context.php">
+                    <small class="text-secondary">আপনার ওয়েবসাইটের ai_context.php লিংকটি এখানে দিন।</small>
                 </div>
-                <button type="submit" class="btn btn-info w-100 fw-bold py-2">💾 Save & Connect Gemini 3.1 Flash</button>
+                <div class="mb-3">
+                    <label class="form-label text-warning">4. Gemini API Keys (মেইন ব্রেন):</label>
+                    <textarea name="gemini_keys" rows="4" class="form-control bg-dark text-white" placeholder="প্রতি লাইনে ১টি করে দিন...">{{ gemini_keys }}</textarea>
+                </div>
+                <button type="submit" class="btn btn-info w-100 fw-bold py-2">💾 Save & Sync Everything</button>
             </form>
         </div>
     </div>
@@ -280,6 +345,9 @@ def index():
         HTML_CODE,
         bot_token=get_data("bot_token", DEFAULT_BOT_TOKEN),
         admin_id=get_data("admin_id", ""),
+        site_context_url=get_data(
+            "site_context_url", "https://www.venomtopup.shop/ai_context.php"
+        ),
         gemini_keys=get_data("gemini_keys", ""),
         is_running=is_running,
     )
@@ -289,6 +357,9 @@ def index():
 def save():
     set_data("bot_token", request.form.get("bot_token", "").strip())
     set_data("admin_id", request.form.get("admin_id", "").strip())
+    set_data(
+        "site_context_url", request.form.get("site_context_url", "").strip()
+    )
     set_data("gemini_keys", request.form.get("gemini_keys", "").strip())
 
     global current_bot
